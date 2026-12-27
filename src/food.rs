@@ -3,7 +3,7 @@ use rand::{Rng, RngExt};
 
 use crate::{
     AppState, Handlers, Hp, SimParams, WorldEntity, sim_active,
-    world::{Obstacle, WorldEnvReady, WorldMap},
+    world::{Obstacle, WorldEnvReady, WorldMap, torus_dist_sq, wrap_pos},
 };
 
 pub struct FoodPlugin;
@@ -28,20 +28,33 @@ impl Plugin for FoodPlugin {
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FoodKind {
     Flora,
-    SporeB,
     Nectar,
     Carrion,
 }
 
 impl FoodKind {
-    /// Sensory morph cue fed to NN input 10 (`-1.0` = Emerald Flora, `+1.0` = Violet SporeB, `0.0` = safe Nectar/Carrion).
+    /// Sensory trophic cue fed to NN input 10 (`-1.0` = Flora, `0.0` = Nectar, `+0.75` = rival Egg, `+1.0` = Carrion).
     #[inline]
     pub fn morph_cue(self) -> f32 {
         match self {
             FoodKind::Flora => -1.0,
-            FoodKind::SporeB => 1.0,
-            FoodKind::Nectar | FoodKind::Carrion => 0.0,
+            FoodKind::Nectar => 0.0,
+            FoodKind::Carrion => 1.0,
         }
+    }
+
+    #[inline]
+    pub fn max_hp(self) -> f32 {
+        match self {
+            FoodKind::Flora => 1.2,
+            FoodKind::Nectar => 2.0,
+            FoodKind::Carrion => 1.6,
+        }
+    }
+
+    #[inline]
+    pub fn visual_scale(hp: f32) -> f32 {
+        (0.65 + 0.55 * hp).clamp(0.5, 1.6)
     }
 }
 
@@ -56,25 +69,37 @@ fn pick_noise_position(
     kind: FoodKind,
     obstacles: &[(Vec2, f32)],
 ) -> Vec2 {
-    let bound = half_size - 80.0;
     let mut best_pos = Vec2::new(
-        rng.random_range(-bound..bound),
-        rng.random_range(-bound..bound),
+        rng.random_range(-half_size..half_size),
+        rng.random_range(-half_size..half_size),
     );
     let mut best_score = -1.0f32;
 
-    for _ in 0..4 {
+    for _ in 0..12 {
         let cand = Vec2::new(
-            rng.random_range(-bound..bound),
-            rng.random_range(-bound..bound),
+            rng.random_range(-half_size..half_size),
+            rng.random_range(-half_size..half_size),
         );
-        if obstacles.iter().any(|&(op, orad)| cand.distance(op) < orad + 18.0) {
+        if obstacles
+            .iter()
+            .any(|&(op, orad)| torus_dist_sq(cand, op, half_size) < (orad + 18.0).powi(2))
+        {
             continue;
         }
-        let jitter = rng.random_range(0.0..0.32);
+        let jitter = rng.random_range(0.0..0.07);
         let score = match kind {
-            FoodKind::Flora | FoodKind::SporeB => world_map.fertility_at(cand, patchiness) + jitter,
-            FoodKind::Nectar => world_map.mineral_at(cand).powi(2) + jitter * 0.5,
+            FoodKind::Flora => {
+                let f = world_map.fertility_at(cand, patchiness);
+                if f < 0.06 { f * 0.1 } else { f + jitter }
+            }
+            FoodKind::Nectar => {
+                let m = world_map.mineral_at(cand);
+                if m < 0.12 {
+                    m * 0.1
+                } else {
+                    m.powi(2) * 1.2 + jitter * 0.5
+                }
+            }
             FoodKind::Carrion => 1.0,
         };
         if score > best_score {
@@ -100,12 +125,10 @@ fn setup_food(
     let initial = (params.max_food * 3 / 4).max(100);
 
     for i in 0..initial {
-        let kind = if i % 7 == 0 {
+        let kind = if i % 5 == 0 {
             FoodKind::Nectar
-        } else if i % 2 == 0 {
-            FoodKind::Flora
         } else {
-            FoodKind::SporeB
+            FoodKind::Flora
         };
         let pos = pick_noise_position(
             &mut rng,
@@ -116,7 +139,7 @@ fn setup_food(
             &obs,
         );
         let hp = match kind {
-            FoodKind::Flora | FoodKind::SporeB => rng.random_range(0.65..1.05),
+            FoodKind::Flora => rng.random_range(0.65..1.05),
             FoodKind::Nectar => rng.random_range(1.25..1.75),
             FoodKind::Carrion => 1.1,
         };
@@ -140,7 +163,7 @@ fn regrow_system(
         return;
     }
 
-    let dt = time.delta_secs() * params.sim_speed;
+    let dt = time.delta_secs();
     acc.0 += dt * (params.food_spawn_per_tick as f32) * 2.15;
     let want = acc.0.floor() as usize;
     if want == 0 {
@@ -156,12 +179,10 @@ fn regrow_system(
     let mut rng = rand::rng();
 
     for _ in 0..count {
-        let kind = if rng.random_bool(0.16) {
+        let kind = if rng.random_bool(0.22) {
             FoodKind::Nectar
-        } else if rng.random_bool(0.5) {
-            FoodKind::Flora
         } else {
-            FoodKind::SporeB
+            FoodKind::Flora
         };
         let pos = pick_noise_position(
             &mut rng,
@@ -172,7 +193,7 @@ fn regrow_system(
             &obs,
         );
         let hp = match kind {
-            FoodKind::Flora | FoodKind::SporeB => rng.random_range(0.65..1.05),
+            FoodKind::Flora => rng.random_range(0.65..1.05),
             FoodKind::Nectar => rng.random_range(1.25..1.75),
             FoodKind::Carrion => 1.1,
         };
@@ -182,7 +203,6 @@ fn regrow_system(
 
 fn carrion_decay_system(
     time: Res<Time>,
-    params: Res<SimParams>,
     mut foods: Query<
         (&mut Hp, &FoodKind),
         (
@@ -192,13 +212,13 @@ fn carrion_decay_system(
         ),
     >,
 ) {
-    let dt = time.delta_secs() * params.sim_speed;
+    let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
     foods.par_iter_mut().for_each(|(mut hp, kind)| {
         if *kind == FoodKind::Carrion {
-            hp.0 -= dt * 0.035;
+            hp.0 -= dt * 0.015;
         }
     });
 }
@@ -207,12 +227,33 @@ pub fn spawn_carrion(
     commands: &mut Commands,
     handlers: &Handlers,
     pos: Vec2,
-    victim_satiety: f32,
+    biomass_energy: f32,
+    world_half_size: f32,
 ) {
     let mut rng = rand::rng();
-    let offset = Vec2::new(rng.random_range(-14.0..14.0), rng.random_range(-14.0..14.0));
-    let hp = (0.18 + victim_satiety.clamp(0.0, 2.0) * 0.35).clamp(0.18, 0.60);
-    spawn_food(commands, handlers, pos + offset, hp, FoodKind::Carrion);
+    if biomass_energy > 1.30 {
+        let chunk = (biomass_energy * 0.5).clamp(0.22, 1.55);
+        for _ in 0..2 {
+            let offset = Vec2::new(rng.random_range(-16.0..16.0), rng.random_range(-16.0..16.0));
+            spawn_food(
+                commands,
+                handlers,
+                wrap_pos(pos + offset, world_half_size),
+                chunk,
+                FoodKind::Carrion,
+            );
+        }
+    } else {
+        let offset = Vec2::new(rng.random_range(-14.0..14.0), rng.random_range(-14.0..14.0));
+        let hp = biomass_energy.clamp(0.20, 1.55);
+        spawn_food(
+            commands,
+            handlers,
+            wrap_pos(pos + offset, world_half_size),
+            hp,
+            FoodKind::Carrion,
+        );
+    }
 }
 
 pub fn spawn_food(
@@ -224,12 +265,11 @@ pub fn spawn_food(
 ) {
     let mat = match kind {
         FoodKind::Flora => handlers.mat_flora.clone().unwrap(),
-        FoodKind::SporeB => handlers.mat_spore_b.clone().unwrap(),
         FoodKind::Nectar => handlers.mat_nectar.clone().unwrap(),
         FoodKind::Carrion => handlers.mat_carrion.clone().unwrap(),
     };
 
-    let s = (0.65 + 0.55 * hp).clamp(0.5, 1.6);
+    let s = FoodKind::visual_scale(hp);
     commands.spawn((
         WorldEntity,
         Food,

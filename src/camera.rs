@@ -5,6 +5,7 @@ use bevy::{
 use crate::{
     AppState, SimParams,
     sectarii::{Brain, Neat, Sectarian},
+    world::{torus_delta, wrap_pos},
 };
 
 pub struct CameraPlugin;
@@ -95,12 +96,12 @@ impl CameraController {
         self.leash_vel = Vec2::ZERO;
     }
 
-    pub fn focus_world_point(&mut self, world_pos: Vec2) {
+    pub fn focus_world_point(&mut self, world_pos: Vec2, world_half_size: f32) {
         self.anchor_pos = self.pos;
         self.leash_offset = Vec2::ZERO;
         self.leash_vel = Vec2::ZERO;
         if self.mode == CameraMode::Free {
-            self.vel = (world_pos - self.pos) * 4.5;
+            self.vel = torus_delta(self.pos, world_pos, world_half_size) * 4.5;
         }
     }
 }
@@ -156,7 +157,7 @@ fn camera_control_system(
             } else {
                 1.0
             };
-            ctrl.target_scale = (ctrl.target_scale * zoom_factor).clamp(0.16, 14.0);
+            ctrl.target_scale = (ctrl.target_scale * zoom_factor).clamp(0.16, 24.0);
         }
     } else {
         wheel_reader.clear();
@@ -164,10 +165,10 @@ fn camera_control_system(
 
     if !guard.keyboard_over_ui {
         if keys.pressed(KeyCode::Equal) || keys.pressed(KeyCode::NumpadAdd) {
-            ctrl.target_scale = (ctrl.target_scale * (1.0 - 1.8 * dt)).clamp(0.16, 14.0);
+            ctrl.target_scale = (ctrl.target_scale * (1.0 - 1.8 * dt)).clamp(0.16, 24.0);
         }
         if keys.pressed(KeyCode::Minus) || keys.pressed(KeyCode::NumpadSubtract) {
-            ctrl.target_scale = (ctrl.target_scale * (1.0 + 1.8 * dt)).clamp(0.16, 14.0);
+            ctrl.target_scale = (ctrl.target_scale * (1.0 + 1.8 * dt)).clamp(0.16, 24.0);
         }
         if keys.just_pressed(KeyCode::KeyC) {
             ctrl.recenter_leash();
@@ -177,7 +178,7 @@ fn camera_control_system(
     // Spring-damper zoom interpolation
     let zoom_force = (ctrl.target_scale - ctrl.scale) * 64.0 - ctrl.scale_vel * 14.0;
     ctrl.scale_vel += zoom_force * dt;
-    ctrl.scale = (ctrl.scale + ctrl.scale_vel * dt).clamp(0.16, 14.0);
+    ctrl.scale = (ctrl.scale + ctrl.scale_vel * dt).clamp(0.16, 24.0);
 
     // 2. Keyboard & Mouse Drag Panning (works as direct momentum in Free, or leashed offset in Follow modes)
     let mut kb_dir = Vec2::ZERO;
@@ -226,8 +227,8 @@ fn camera_control_system(
         ctrl.last_cursor = None;
     }
 
-    // 3. Mode-specific weighted dynamics
-    let bound = params.world_half_size + 400.0;
+    // 3. Mode-specific weighted dynamics (continuous toroidal wrap)
+    let half = params.world_half_size;
     match ctrl.mode {
         CameraMode::Free => {
             if ctrl.drag_active && drag_impulse.length_squared() > 0.01 {
@@ -238,8 +239,7 @@ fn camera_control_system(
                 ctrl.vel *= (-7.0 * dt).exp();
             }
             let vel = ctrl.vel;
-            ctrl.pos += vel * dt;
-            ctrl.pos = ctrl.pos.clamp(Vec2::splat(-bound), Vec2::splat(bound));
+            ctrl.pos = wrap_pos(ctrl.pos + vel * dt, half);
             ctrl.anchor_pos = ctrl.pos;
         }
         CameraMode::FollowBest => {
@@ -283,7 +283,7 @@ fn camera_control_system(
                 (None, None) => ctrl.anchor_pos,
             };
 
-            update_leashed_follow(&mut ctrl, target_pos, kb_accel, drag_impulse, dt, bound);
+            update_leashed_follow(&mut ctrl, target_pos, kb_accel, drag_impulse, dt, half);
         }
         CameraMode::FollowSelected => {
             // If selected entity dies, stay smoothly at its last anchor_pos (zero sudden jump)
@@ -293,7 +293,7 @@ fn camera_control_system(
                 .map(|(_, tr, _)| tr.translation.truncate())
                 .unwrap_or(ctrl.anchor_pos);
 
-            update_leashed_follow(&mut ctrl, target_pos, kb_accel, drag_impulse, dt, bound);
+            update_leashed_follow(&mut ctrl, target_pos, kb_accel, drag_impulse, dt, half);
         }
     }
 
@@ -310,10 +310,10 @@ fn update_leashed_follow(
     kb_accel: Vec2,
     drag_impulse: Vec2,
     dt: f32,
-    bound: f32,
+    half: f32,
 ) {
-    // 1. Capped spring-damper moves anchor_pos smoothly toward target_pos (anti-jump on death/switch)
-    let disp = target_pos - ctrl.anchor_pos;
+    // 1. Capped spring-damper moves anchor_pos along shortest toroidal vector (no seam slingshot)
+    let disp = torus_delta(ctrl.anchor_pos, target_pos, half);
     let spring = disp * 18.0 - ctrl.anchor_vel * 7.5;
     ctrl.anchor_vel += spring * dt;
     let max_speed = 2600.0 * ctrl.scale.max(0.75);
@@ -321,6 +321,12 @@ fn update_leashed_follow(
         ctrl.anchor_vel = ctrl.anchor_vel.normalize() * max_speed;
     }
     ctrl.anchor_pos += ctrl.anchor_vel * dt;
+    let wrapped_anchor = wrap_pos(ctrl.anchor_pos, half);
+    let shift = wrapped_anchor - ctrl.anchor_pos;
+    if shift != Vec2::ZERO {
+        ctrl.anchor_pos = wrapped_anchor;
+        ctrl.pos += shift;
+    }
 
     // 2. Leash offset lets user pan freely around the tracked individual up to a soft leash radius
     let max_leash = 560.0 * ctrl.scale.max(0.5);
@@ -343,9 +349,8 @@ fn update_leashed_follow(
     }
 
     // 3. Final camera position combines smoothed anchor + leashed offset with light weight
-    let desired =
-        (ctrl.anchor_pos + ctrl.leash_offset).clamp(Vec2::splat(-bound), Vec2::splat(bound));
-    let cam_spring = (desired - ctrl.pos) * 42.0 - ctrl.vel * 11.0;
+    let desired = ctrl.anchor_pos + ctrl.leash_offset;
+    let cam_spring = torus_delta(ctrl.pos, desired, half) * 42.0 - ctrl.vel * 11.0;
     ctrl.vel += cam_spring * dt;
-    ctrl.pos += ctrl.vel * dt;
+    ctrl.pos = wrap_pos(ctrl.pos + ctrl.vel * dt, half);
 }
